@@ -3,7 +3,7 @@ on: [workflow_dispatch, push]
 
 jobs:
   build-ios:
-    runs-on: macos-13
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
