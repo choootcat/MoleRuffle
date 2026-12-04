@@ -87,6 +87,8 @@ pub fn apply_mole_settings(builder: PlayerBuilder) -> PlayerBuilder {
         .with_page_url(Some(SPOOF_URL.to_string()))
         // 伪装成较新的 Flash Player 版本(摩尔庄园按 plugin 版本判断兼容)
         .with_player_version(Some(32))
+        // ★ 锁死引擎逻辑帧率 24 FPS:防止子 SWF 自行拉高 stage.frameRate 导致 AVM2 解释器/GPU 功耗飙升
+        .with_frame_rate(Some(24.0))
 }
 
 /// 摩尔庄园本地存储(Flash `SharedObject` / `.sol`)的磁盘根目录。
@@ -234,39 +236,51 @@ pub struct MoleUiBackend {
     /// 应用内剪贴板兜底(移动端无系统剪贴板时用;桌面也作镜像)。
     clip: Arc<std::sync::Mutex<String>>,
     /// 是否需要弹出软键盘:Flash 文本框聚焦时引擎调 open_virtual_keyboard 置 true,
-    /// 失焦置 false。平台壳轮询此标志去 set_ime_allowed(显示/隐藏 iOS 软键盘)。
+    /// 失焦置 false。平台壳轮询此标志去触发输入法/原生输入框。
     kbd: Arc<std::sync::atomic::AtomicBool>,
+    /// 每次 `open_virtual_keyboard` 调用自增的代数计数器:用于区分“首次聚焦/再次点选同一文本框”
+    /// 与“用户关闭原生输入弹窗但文本框仍保持聚焦”,避免弹窗死循环重弹或再次点击无法唤起。
+    kbd_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MoleUiBackend {
-    /// 加载系统字体(mac=PingFang / win=YaHei / iOS=PingFang / Android=Noto CJK)。
+    /// 加载系统字体(mac=PingFang / win=YaHei / iOS=内置零拷贝 PingFang / Android=Noto CJK)。
     pub fn with_system_fonts() -> Self {
+        #[allow(unused_mut)]
         let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        // iOS/Android 上 `load_system_fonts` 常找不到系统字体目录(返回 0),
-        // 这里显式补上各平台的系统字体路径,确保有中文字体可回退。
-        for dir in [
-            "/System/Library/Fonts",              // iOS / macOS
-            "/System/Library/Fonts/Core",         // iOS 核心字体(含 PingFang)
-            "/System/Library/Fonts/Cache",        // iOS
-            "/System/Library/Fonts/Supplemental", // macOS(Arial Unicode 等)
-            "/system/fonts",                      // Android(Noto CJK)
-            "/system/font",
-            "/data/fonts",
-        ] {
-            db.load_fonts_dir(dir);
+        // iOS 真机沙盒读不到系统 CJK 字体,最终固定走零拷贝 BUNDLED_FONT,跳过启动全盘扫描省 CPU/内存。
+        #[cfg(not(target_os = "ios"))]
+        {
+            db.load_system_fonts();
+            for dir in [
+                "/System/Library/Fonts",
+                "/System/Library/Fonts/Core",
+                "/System/Library/Fonts/Cache",
+                "/System/Library/Fonts/Supplemental",
+                "/system/fonts",
+                "/system/font",
+                "/data/fonts",
+            ] {
+                db.load_fonts_dir(dir);
+            }
         }
         tracing::info!("MoleUiBackend: 载入 {} 个字体面", db.len());
         Self {
             fonts: Arc::new(db),
             clip: Arc::new(std::sync::Mutex::new(String::new())),
             kbd: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            kbd_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
     /// 平台壳取这个标志:为 true 时该弹软键盘(set_ime_allowed(true)),false 时收起。
     pub fn keyboard_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.kbd.clone()
+    }
+
+    /// 平台壳取这个代数计数:每次 Flash 请求打开软键盘都会 +1,供 iOS 原生输入弹窗去重与重唤。
+    pub fn keyboard_gen(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.kbd_gen.clone()
     }
 
     fn try_register(
@@ -395,8 +409,10 @@ impl UiBackend for MoleUiBackend {
         Vec::new()
     }
     fn open_virtual_keyboard(&self) {
-        // Flash 文本框聚焦:请求弹软键盘(平台壳轮询 keyboard_flag 去 set_ime_allowed)
+        // Flash 文本框聚焦/点击:请求弹软键盘或 iOS 原生中文输入框
         self.kbd.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.kbd_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     fn close_virtual_keyboard(&self) {
         self.kbd.store(false, std::sync::atomic::Ordering::Relaxed);

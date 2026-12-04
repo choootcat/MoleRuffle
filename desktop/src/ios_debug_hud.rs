@@ -72,8 +72,12 @@ impl DebugHud {
         let bg = unsafe { UIColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.45) };
         label.setBackgroundColor(Some(&bg));
 
-        // 初始 frame:左上角,避开刘海。宽度给个保守值,稍后 set_text 会按内容布局。
+        // 初始固定 frame:左上角,避开刘海。后续 set_text 不再反复 sizeToFit/setFrame 触发重排。
         label.setFrame(initial_frame(top_inset));
+
+        // ★ 默认隐藏:避免半透明 UILabel 叠在全屏 CAMetalLayer 上破坏 iOS Direct-to-Display
+        //   直出合成(迫使 backboardd 持续介入整屏 Alpha 混合导致发热)。三指单击屏幕可切换显隐。
+        label.setHidden(true);
 
         // 加到 winit 的 UIView 之上(CAMetalLayer 之上),HUD 即可见。
         unsafe { ui_view.addSubview(&label) };
@@ -87,27 +91,12 @@ impl DebugHud {
 
     /// 更新 HUD 文本。必须在主线程调用(由 `self.mtm` 在类型层面保证调用者持有标记)。
     ///
-    /// 每次按内容重新计算高度并贴回左上角,文本变长/变短都能自适应。
+    /// 使用固定 frame,不再每帧调用 `sizeToFit()` / `setFrame()`,消除 UIKit 布局重排开销。
     pub fn set_text(&self, text: &str) {
         let _ = self.mtm; // 显式说明:本方法依赖 self 仍处于主线程上下文。
+        let _ = self.top_inset;
         let ns = NSString::from_str(text);
         unsafe { self.label.setText(Some(&ns)) };
-
-        // 按内容自适应高度:sizeToFit 后,把 frame 钉回左上角(避开刘海),并加内边距。
-        unsafe { self.label.sizeToFit() };
-        let fitted: CGRect = self.label.frame();
-        const PAD_X: f64 = 8.0;
-        const PAD_Y: f64 = 4.0;
-        self.label.setFrame(CGRect {
-            origin: CGPoint {
-                x: 8.0,
-                y: self.top_inset,
-            },
-            size: CGSize {
-                width: fitted.size.width + PAD_X * 2.0,
-                height: fitted.size.height + PAD_Y * 2.0,
-            },
-        });
     }
 
     /// 显示 / 隐藏 HUD(不销毁,随时可再显示)。
@@ -116,13 +105,13 @@ impl DebugHud {
     }
 }
 
-/// HUD 初始 frame:左上角,y 避开刘海,给个保守宽高(随后 set_text 会按内容覆盖)。
+/// HUD 固定 frame:左上角,y 避开刘海,给足 6 行等宽绿字空间,避免运行期反复重排。
 fn initial_frame(top_inset: f64) -> CGRect {
     CGRect {
         origin: CGPoint { x: 8.0, y: top_inset },
         size: CGSize {
-            width: 320.0,
-            height: 120.0,
+            width: 340.0,
+            height: 126.0,
         },
     }
 }
@@ -130,14 +119,18 @@ fn initial_frame(top_inset: f64) -> CGRect {
 // ───────────────────────── 设备热状态(温度的公开代理)─────────────────────────
 // iOS 不暴露真实摄氏度,公开 API 只有 NSProcessInfo.thermalState(正常/偏热/过热/严重)。
 // 用 objc2 的 msg_send FFI 直取,免给 objc2-foundation 加 NSProcessInfo feature。任意线程可调。
-pub fn thermal_state() -> &'static str {
+/// 原始热状态枚举值:0=Nominal(正常), 1=Fair(偏热), 2=Serious(过热), 3=Critical(严重)。
+pub fn thermal_state_raw() -> isize {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
-    let state: isize = unsafe {
+    unsafe {
         let pi: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
         msg_send![pi, thermalState]
-    };
-    match state {
+    }
+}
+
+pub fn thermal_state() -> &'static str {
+    match thermal_state_raw() {
         0 => "正常", // Nominal
         1 => "偏热", // Fair
         2 => "过热", // Serious
@@ -146,12 +139,14 @@ pub fn thermal_state() -> &'static str {
     }
 }
 
-// ───────────────────────── 网络状态(在线/WiFi/蜂窝)─────────────────────────
-// SystemConfiguration 的 SCNetworkReachability(同步、可轮询)。8.8.8.8 纯地址查询,
-// 不触发本地网络隐私弹窗、无需 entitlement。模拟器恒为 WiFi/离线(无蜂窝)。
+// ───────────────────────── 网络状态(长间隔缓存,避免主线程高频同步 IPC)─────────────────────────
+// 原实现每 0.5 秒在主线程同步 Create+GetFlags+Release SCNetworkReachability,
+// 频繁阻塞主线程与 configd 通信。这里改为 30 秒缓存,且仅在 HUD 可见时才会读取。
 mod net {
     use std::os::raw::{c_char, c_int, c_void};
     use std::ptr;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     type SCNetworkReachabilityRef = *const c_void;
     type Flags = u32;
@@ -162,6 +157,9 @@ mod net {
     const INTERVENTION_REQUIRED: Flags = 1 << 4;
     const CONNECTION_ON_DEMAND: Flags = 1 << 5;
     const IS_WWAN: Flags = 1 << 18; // 仅 iOS:蜂窝
+    const CACHE_TTL: Duration = Duration::from_secs(30);
+
+    static CACHED: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
 
     #[link(name = "SystemConfiguration", kind = "framework")]
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -189,8 +187,7 @@ mod net {
         }
     }
 
-    /// 当前网络状态:"离线" | "蜂窝" | "WiFi"。内部 CFRelease,无泄漏。
-    pub fn status() -> &'static str {
+    fn query_once() -> &'static str {
         let host = b"8.8.8.8\0".as_ptr() as *const c_char;
         unsafe {
             let r = SCNetworkReachabilityCreateWithName(ptr::null(), host);
@@ -207,6 +204,23 @@ mod net {
                 parse(flags)
             }
         }
+    }
+
+    /// 当前网络状态:"离线" | "蜂窝" | "WiFi"(30 秒缓存,免主线程高频同步系统调用)。
+    pub fn status() -> &'static str {
+        let now = Instant::now();
+        if let Ok(guard) = CACHED.lock() {
+            if let Some((ts, val)) = *guard {
+                if now.duration_since(ts) < CACHE_TTL {
+                    return val;
+                }
+            }
+        }
+        let val = query_once();
+        if let Ok(mut guard) = CACHED.lock() {
+            *guard = Some((now, val));
+        }
+        val
     }
 }
 

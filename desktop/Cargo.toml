@@ -29,8 +29,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
 
-# iOS:纯触摸复制粘贴工具条(原生 UIView 叠层)。版本对齐 winit 已用的 objc2 0.5.2 套。
+# iOS:纯触摸复制粘贴工具条 + 原生中文输入弹窗(UIAlertController) + 视口手势缩放。
+# 版本对齐 Cargo.lock 中 winit 已用的 objc2 0.5.2 / block2 0.5.1 套,不引入新版本。
 [target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.5.1"
 objc2 = "0.5.2"
 objc2-foundation = { version = "0.2.2", features = ["NSString", "NSGeometry", "NSArray", "NSItemProvider"] }
 objc2-ui-kit = { version = "0.2.2", features = [
