@@ -1,0 +1,41 @@
+name: Build iOS IPA
+on: [workflow_dispatch, push]
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust & XcodeGen
+        run: |
+          rustup toolchain install stable
+          rustup target add aarch64-apple-ios --toolchain stable
+          brew install xcodegen
+
+      - name: Build Rust Core (Release)
+        run: |
+          cargo +stable build --release --target aarch64-apple-ios -p moleruffle-desktop
+
+      - name: Generate Xcode Project & Build Unsigned App
+        run: |
+          cd ios
+          xcodegen generate
+          cd ..
+          xcodebuild -project ios/MoleRuffle.xcodeproj -scheme MoleRuffle \
+            -configuration Debug -destination 'generic/platform=iOS' \
+            -derivedDataPath /tmp/mole_dd \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -r /tmp/mole_dd/Build/Products/Debug-iphoneos/moleruffle.app Payload/
+          zip -r MoleRuffle-unsigned.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoleRuffle-iOS-Unsigned
+          path: MoleRuffle-unsigned.ipa
